@@ -29,6 +29,13 @@ const (
 	keepVisible  = 30 * time.Second // keep an app on its key this long after it goes quiet
 	defaultDial  = 2.0              // % per knob tick
 	defaultKeyUp = 5.0              // % per key press
+
+	// OpenDeck sends willAppear/willDisappear for every key one by one when the
+	// page changes. Wait for the burst to finish before redrawing, then redraw
+	// everything once more, because OpenDeck drops images that arrive while it is
+	// still switching pages.
+	settleDelay  = 300 * time.Millisecond
+	repaintDelay = 1200 * time.Millisecond
 )
 
 func logf(format string, args ...any) { log.Printf(format, args...) }
@@ -73,6 +80,10 @@ type Plugin struct {
 
 	masterPending float64 // knob turns not yet sent to Windows (coalesced)
 	masterQueued  bool
+
+	settling     bool        // keys are appearing/disappearing: don't redraw yet
+	settleTimer  *time.Timer // fires once the appear/disappear burst is over
+	repaintTimer *time.Timer // forced redraw after a page switch
 }
 
 func main() {
@@ -139,12 +150,14 @@ func (p *Plugin) handle(ev inEvent) {
 		if ev.Action == actSlot {
 			p.slots[ev.Context] = &slot{context: ev.Context, device: ev.Device, row: pl.Coordinates.Row, col: pl.Coordinates.Column}
 			p.send(map[string]any{"event": "setTitle", "context": ev.Context, "payload": map[string]any{"title": ""}})
-			p.refreshSlots()
+			p.scheduleRefresh()
 		}
 	case "willDisappear":
 		if ev.Action == actSlot {
+			// Don't reshuffle apps onto the other keys right away: when leaving a page
+			// they are about to disappear too, and OpenDeck would store those images.
 			delete(p.slots, ev.Context)
-			p.refreshSlots()
+			p.scheduleRefresh()
 		}
 	case "keyDown":
 		switch ev.Action {
@@ -283,8 +296,44 @@ func (p *Plugin) onAudio(list []AppInfo) {
 	p.refreshSlots()
 }
 
+// scheduleRefresh redraws the slot keys once a burst of appear/disappear events
+// is over, and once more a bit later. Called with p.mu held.
+func (p *Plugin) scheduleRefresh() {
+	p.settling = true
+	if p.settleTimer != nil {
+		p.settleTimer.Stop()
+	}
+	if p.repaintTimer != nil {
+		p.repaintTimer.Stop()
+	}
+	p.settleTimer = time.AfterFunc(settleDelay, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.settling = false
+		p.repaintSlots()
+	})
+	p.repaintTimer = time.AfterFunc(repaintDelay, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if !p.settling {
+			p.repaintSlots()
+		}
+	})
+}
+
+// repaintSlots resends every slot image, even unchanged ones. Called with p.mu held.
+func (p *Plugin) repaintSlots() {
+	for _, s := range p.slots {
+		s.lastSig = ""
+	}
+	p.refreshSlots()
+}
+
 // refreshSlots assigns apps to slot keys (top-left to bottom-right) and redraws changed keys.
 func (p *Plugin) refreshSlots() {
+	if p.settling {
+		return // a page switch is in progress; scheduleRefresh will redraw
+	}
 	list := make([]*slot, 0, len(p.slots))
 	for _, s := range p.slots {
 		list = append(list, s)
